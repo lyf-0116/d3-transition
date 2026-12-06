@@ -1,5 +1,5 @@
 import {dispatch} from "d3-dispatch";
-import {timer, timeout} from "d3-timer";
+import {now, timer, timeout} from "d3-timer";
 
 var emptyOn = dispatch("start", "end", "cancel", "interrupt");
 var emptyTween = [];
@@ -27,6 +27,8 @@ export default function(node, name, id, index, group, timing) {
     duration: timing.duration,
     ease: timing.ease,
     timer: null,
+    retry: null,
+    initialized: false,
     state: CREATED
   });
 }
@@ -69,8 +71,21 @@ function create(node, id, self) {
   function start(elapsed) {
     var i, j, n, o;
 
-    // If the state is not SCHEDULED, then we previously errored on start.
-    if (self.state !== SCHEDULED) return stop();
+    // A callback from a superseded retry or the re-armed timer can arrive after
+    // the transition was already terminated and its record removed; there is
+    // nothing left to settle.
+    if (self.state === ENDED) return;
+
+    // If the state is not SCHEDULED, then a previous start attempt threw while
+    // dispatching the start event or initializing tweens (the state is left at
+    // STARTING/STARTED without completing initialization); the re-armed timer
+    // invokes start again and stops the broken transition. A redundant call for
+    // a transition that already finished initializing is a no-op so that rapid
+    // re-triggering cannot terminate the live transition itself.
+    if (self.state !== SCHEDULED) {
+      if (self.initialized) return;
+      return stop();
+    }
 
     for (i in schedules) {
       o = schedules[i];
@@ -79,12 +94,19 @@ function create(node, id, self) {
       // While this element already has a starting transition during this frame,
       // defer starting an interrupting transition until that transition has a
       // chance to tick (and possibly end); see d3/d3-transition#54!
-      if (o.state === STARTED) return timeout(start);
+      if (o.state === STARTED) {
+        // Keep the retry tracked so interruption/cancellation can cancel it and
+        // repeated deferrals never pile up detached timers.
+        if (self.retry) self.retry.stop();
+        self.retry = timeout(start);
+        return;
+      }
 
       // Interrupt the active transition, if any.
       if (o.state === RUNNING) {
         o.state = ENDED;
         o.timer.stop();
+        if (o.retry) o.retry.stop();
         o.on.call("interrupt", node, node.__data__, o.index, o.group);
         delete schedules[i];
       }
@@ -93,10 +115,14 @@ function create(node, id, self) {
       else if (+i < id) {
         o.state = ENDED;
         o.timer.stop();
+        if (o.retry) o.retry.stop();
         o.on.call("cancel", node, node.__data__, o.index, o.group);
         delete schedules[i];
       }
     }
+
+    // This invocation is the one that proceeds; drop any earlier deferred retry.
+    if (self.retry) self.retry.stop();
 
     // Defer the first tick to end of the current frame; see d3/d3#1576.
     // Note the transition may be canceled after start and before the first tick!
@@ -105,7 +131,12 @@ function create(node, id, self) {
     timeout(function() {
       if (self.state === STARTED) {
         self.state = RUNNING;
-        self.timer.restart(tick, self.delay, self.time);
+        // Anchor the tick clock to the actual start instant. For the ordinary
+        // path this equals self.time + self.delay; when start was deferred by
+        // the STARTED guard (rapid same-name re-triggering), the old anchor was
+        // the original creation time and a delayed first frame would otherwise
+        // jump straight to the end.
+        self.timer.restart(tick, 0, now() - elapsed);
         tick(elapsed);
       }
     });
@@ -125,6 +156,7 @@ function create(node, id, self) {
       }
     }
     tween.length = j + 1;
+    self.initialized = true;
   }
 
   function tick(elapsed) {
@@ -146,6 +178,7 @@ function create(node, id, self) {
   function stop() {
     self.state = ENDED;
     self.timer.stop();
+    if (self.retry) self.retry.stop();
     delete schedules[id];
     for (var i in schedules) return;
     delete node.__transition;
