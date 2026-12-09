@@ -1,8 +1,12 @@
 import {dispatch} from "d3-dispatch";
-import {timer, timeout} from "d3-timer";
+import {timer, timeout, now as timerNow} from "d3-timer";
 
 var emptyOn = dispatch("start", "end", "cancel", "interrupt");
 var emptyTween = [];
+
+var pausing = false,
+    pauseTime = 0,
+    live = new Set();
 
 export var CREATED = 0;
 export var SCHEDULED = 1;
@@ -11,6 +15,40 @@ export var STARTED = 3;
 export var RUNNING = 4;
 export var ENDING = 5;
 export var ENDED = 6;
+
+export function pause() {
+  if (pausing) return;
+  pausing = true;
+  pauseTime = timerNow();
+}
+
+export function resume() {
+  if (!pausing) return;
+  pausing = false;
+  var shift = timerNow() - pauseTime;
+  if (shift > 0) {
+    for (var self of live) {
+      var schedules = self.node.__transition;
+      if (!schedules || schedules[self.id] !== self) live.delete(self);
+      else self.time += shift, self.timer._time += shift;
+    }
+  }
+}
+
+export function paused() {
+  return pausing;
+}
+
+export function now() {
+  return pausing ? pauseTime : timerNow();
+}
+
+function prune() {
+  for (var self of live) {
+    var schedules = self.node.__transition;
+    if (!schedules || schedules[self.id] !== self) live.delete(self);
+  }
+}
 
 export default function(node, name, id, index, group, timing) {
   var schedules = node.__transition;
@@ -56,9 +94,14 @@ function create(node, id, self) {
   // Initialize the self timer when the transition is created.
   // Note the actual delay is not known until the first callback!
   schedules[id] = self;
+  self.node = node;
+  self.id = id;
   self.timer = timer(schedule, 0, self.time);
+  live.add(self);
+  if (live.size > 100) prune();
 
   function schedule(elapsed) {
+    if (pausing) return;
     self.state = SCHEDULED;
     self.timer.restart(start, self.delay, self.time);
 
@@ -68,6 +111,8 @@ function create(node, id, self) {
 
   function start(elapsed) {
     var i, j, n, o;
+
+    if (pausing) return;
 
     // If the state is not SCHEDULED, then we previously errored on start.
     if (self.state !== SCHEDULED) return stop();
@@ -128,6 +173,7 @@ function create(node, id, self) {
   }
 
   function tick(elapsed) {
+    if (pausing) return;
     var t = elapsed < self.duration ? self.ease.call(null, elapsed / self.duration) : (self.timer.restart(stop), self.state = ENDING, 1),
         i = -1,
         n = tween.length;
@@ -144,6 +190,7 @@ function create(node, id, self) {
   }
 
   function stop() {
+    live.delete(self);
     self.state = ENDED;
     self.timer.stop();
     delete schedules[id];

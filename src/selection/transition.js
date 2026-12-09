@@ -1,7 +1,6 @@
 import {Transition, newId} from "../transition/index.js";
-import schedule from "../transition/schedule.js";
+import schedule, {now} from "../transition/schedule.js";
 import {easeCubicInOut} from "d3-ease";
-import {now} from "d3-timer";
 
 var defaultTiming = {
   time: null, // Set on use.
